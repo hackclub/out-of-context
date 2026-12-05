@@ -24,6 +24,11 @@ export async function isSuperAdmin(userId: string) {
 	return user?.role === 'SUPER_ADMIN'
 }
 
+export async function isOptedOut(userId: string) {
+	const user = await getUser(userId)
+	return user?.optedOut ?? false
+}
+
 export async function setUserTrusted(userId: string, isTrusted: boolean) {
 	const [user] = await db
 		.update(users)

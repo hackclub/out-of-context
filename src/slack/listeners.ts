@@ -27,6 +27,7 @@ import {
 	createUser,
 	getUser,
 	isAdmin,
+	isOptedOut,
 	isSuperAdmin,
 	setUserOptOut,
 	setUserRole,
@@ -74,6 +75,10 @@ export function attachListeners(app: App, userApp: App) {
 
 			if (attachment.author_id === event.user) {
 				return event.reply("You can't OOC your own message!")
+			}
+
+			if (await isOptedOut(attachment.author_id)) {
+				return event.reply('The author of this message has opted out of being OOCed.')
 			}
 
 			const ban = await getActiveBan(event.user)
@@ -241,6 +246,15 @@ export function attachListeners(app: App, userApp: App) {
 		if (!submission) {
 			return event.respond
 				.message({ ephemeral: true, text: 'Cannot find submission.' })
+				.catch((e) => console.error('Failed to respond to failed approval:', e))
+		}
+
+		if (await isOptedOut(submission.originalMessageUser)) {
+			return event.respond
+				.message({
+					ephemeral: true,
+					text: 'The author of this message has opted out of being OOCed. Please reject it instead.',
+				})
 				.catch((e) => console.error('Failed to respond to failed approval:', e))
 		}
 
