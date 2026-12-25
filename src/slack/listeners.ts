@@ -34,7 +34,13 @@ import {
 	setUserTrusted,
 	type User,
 } from '../queries/users'
-import { forwardMessageFromUser, getContent, originalLink, postContent } from './operations'
+import {
+	forwardMessageFromUser,
+	getContent,
+	getPreview,
+	originalLink,
+	postContent,
+} from './operations'
 import { BAN_CALLBACK_ID, banDurationExpiry, generateBanModal } from './views/ban-modal'
 import { generateUserInspectBlocks } from './views/user-inspect'
 
@@ -110,7 +116,19 @@ export function attachListeners(app: App, userApp: App) {
 				)
 				const content = await getContent(channel.id, event.ts)
 
-				if (content.kind === 'forward') {
+				if (content.kind !== 'forward') {
+					forwarded = await postContent(
+						config.slack.reviewChannelId,
+						content,
+						blocks(section(mrkdwn(title + originalLink(content)).verbatim()))[0]!,
+						{ text: title, footer: blocks(buttons) },
+					).catch((e) => {
+						console.error('Failed to copy message, forwarding instead:', e)
+						return undefined
+					})
+				}
+
+				if (!forwarded) {
 					forwarded = await forwardMessageFromUser(
 						channel.id,
 						event.ts,
@@ -125,13 +143,6 @@ export function attachListeners(app: App, userApp: App) {
 						.channel(forwarded.channel)
 						.message(forwarded.ts)
 						.edit({ blocks: blocks(section(mrkdwn(title).verbatim()), buttons) })
-				} else {
-					forwarded = await postContent(
-						config.slack.reviewChannelId,
-						content,
-						blocks(section(mrkdwn(title + originalLink(content)).verbatim()))[0]!,
-						{ text: title, footer: blocks(buttons) },
-					)
 				}
 			} catch (e) {
 				if (submission) {
@@ -194,7 +205,19 @@ export function attachListeners(app: App, userApp: App) {
 				},
 			}
 
-			if (content.kind === 'forward') {
+			if (content.kind !== 'forward') {
+				const posted = await postContent(config.slack.channelId, content, header, {
+					text: mentions,
+					metadata,
+				}).catch((e) => {
+					console.error('Failed to copy message, forwarding instead:', e)
+					return undefined
+				})
+				postedChannelId = posted?.channel
+				postedMessageTs = posted?.ts
+			}
+
+			if (!postedChannelId || !postedMessageTs) {
 				;({ channel: postedChannelId, ts: postedMessageTs } = await forwardMessageFromUser(
 					submission.forwardedChannelId,
 					submission.forwardedMessageTs,
@@ -205,13 +228,6 @@ export function attachListeners(app: App, userApp: App) {
 					.channel(postedChannelId)
 					.message(postedMessageTs)
 					.edit({ blocks: [header], metadata })
-			} else {
-				;({ channel: postedChannelId, ts: postedMessageTs } = await postContent(
-					config.slack.channelId,
-					content,
-					header,
-					{ text: mentions, metadata },
-				))
 			}
 
 			await app
@@ -226,7 +242,7 @@ export function attachListeners(app: App, userApp: App) {
 								).verbatim(),
 							),
 						),
-						...(content.kind === 'forward' ? [] : content.blocks),
+						...(await getPreview(reviewChannelId, reviewMessageTs)),
 					],
 				})
 
@@ -313,7 +329,6 @@ export function attachListeners(app: App, userApp: App) {
 				.message(submission.forwardedMessageTs)
 				.reply(message)
 
-			// rejection still has to work if the forward has since been deleted
 			const content = await getContent(
 				submission.forwardedChannelId,
 				submission.forwardedMessageTs,
@@ -331,7 +346,10 @@ export function attachListeners(app: App, userApp: App) {
 								).verbatim(),
 							),
 						),
-						...(content && content.kind !== 'forward' ? content.blocks : []),
+						...(await getPreview(
+							event.event.container.channel_id,
+							event.event.container.message_ts,
+						)),
 					],
 				})
 

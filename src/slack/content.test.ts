@@ -49,6 +49,14 @@ test('private text falls back to a section, mentions defused', () => {
 	expect(json).toContain('@here yo')
 })
 
-test('private files keep the forward', () => {
+test('private files are carried along in the container', () => {
+	const file = { name: 'a.pdf', mimetype: 'application/pdf', url_private: 'https://x' }
+	const content = buildContent({ ...base, channel_id: 'D1', files: [file] }, false)
+	expect(content).toMatchObject({ kind: 'copy', files: [file] })
+	expect(JSON.stringify(content)).toContain('a.pdf (in thread)')
+	expect(JSON.stringify(content)).toContain('From a direct message')
+})
+
+test('files that cannot be downloaded keep the forward', () => {
 	expect(buildContent({ ...base, files: [{}] }, false)).toEqual({ kind: 'forward' })
 })

@@ -4,17 +4,24 @@
 import type { AnyBlock } from '@slack/types'
 import type { Attachment } from '../../node_modules/slack.ts/src/api/types/message'
 
+export type SourceFile = {
+	name?: string
+	mimetype?: string
+	url_private?: string
+}
+
 export type SourceAttachment = Attachment & {
-	files?: unknown[]
+	files?: SourceFile[]
 	message_blocks?: { message?: { blocks?: AnyBlock[] } }[]
 }
 
 export type Content =
 	// public channel: Slack unfurls the permalink itself, files and all
 	| { kind: 'link'; url: string; blocks: AnyBlock[] }
-	// private channel or DM: the bot can't see it, so rebuild it from the forward
-	| { kind: 'copy'; blocks: AnyBlock[] }
-	// private with nothing we can rebuild (e.g. files): keep forwarding
+	// private channel or DM: the bot can't see it, so rebuild it from the forward.
+	// `blocks` is a single container; files get re-uploaded into it when posting
+	| { kind: 'copy'; blocks: AnyBlock[]; files: SourceFile[] }
+	// private with nothing we can rebuild: keep forwarding
 	| { kind: 'forward' }
 
 // a copied message must not ping a channel or a whole user group
@@ -36,42 +43,83 @@ function reusable(block: any) {
 	return ['rich_text', 'context', 'header', 'divider'].includes(block.type)
 }
 
+export const isImage = (file: SourceFile) => /^image\/(png|jpe?g|gif)$/.test(file.mimetype ?? '')
+
 export function buildContent(attachment: SourceAttachment, isPublic: boolean): Content {
 	if (isPublic && attachment.from_url) {
 		return { kind: 'link', url: attachment.from_url, blocks: [] }
 	}
 
-	if (attachment.files?.length) return { kind: 'forward' }
+	const files = attachment.files ?? []
+	// deleted or externally hosted files can't be downloaded
+	if (files.some((f) => !f.url_private)) return { kind: 'forward' }
 
-	const original = attachment.message_blocks?.[0]?.message?.blocks ?? []
-	let body: AnyBlock[]
+	const original: any[] = attachment.message_blocks?.[0]?.message?.blocks ?? []
+	let body: any[] = []
 	if (original.length && original.every(reusable)) {
-		body = original.map(({ block_id, ...block }: any) => block as AnyBlock)
+		body = original.map(({ block_id, ...block }) => block)
 	} else if (attachment.text) {
 		body = [{ type: 'section', text: { type: 'mrkdwn', text: attachment.text.slice(0, 3000) } }]
-	} else {
-		return { kind: 'forward' }
 	}
 
-	const author = `*${attachment.author_name ?? 'unknown'}*`
-	const when = attachment.ts
-		? ` <!date^${Math.floor(Number(attachment.ts))}^{date_short_pretty} at {time}|earlier>`
-		: ''
-
-	return {
-		kind: 'copy',
-		blocks: [
-			{
-				type: 'context',
-				elements: [
-					...(attachment.author_icon
-						? [{ type: 'image' as const, image_url: attachment.author_icon, alt_text: 'author' }]
-						: []),
-					{ type: 'mrkdwn', text: author + when },
-				],
-			},
-			// header, status line and buttons share the 50 block limit
-			...(quiet(body) as AnyBlock[]).slice(0, 45),
-		],
+	const others = files.filter((f) => !isImage(f))
+	if (others.length) {
+		const names = others.map((f) => f.name ?? 'file').join(', ')
+		body.push({
+			type: 'context',
+			elements: [{ type: 'plain_text', text: `📎 ${names} (in thread)` }],
+		})
 	}
+	if (!body.length && !files.length) return { kind: 'forward' }
+
+	const title: any[] = [
+		{ type: 'text', text: attachment.author_name ?? 'unknown', style: { bold: true } },
+	]
+	if (attachment.ts) {
+		title.push(
+			{ type: 'text', text: '  ' },
+			{ type: 'date', timestamp: Math.floor(Number(attachment.ts)), format: '{date_short_pretty}' },
+		)
+	}
+
+	const channel = attachment.channel_id
+	const container = {
+		type: 'container',
+		...(attachment.author_icon && {
+			icon: { type: 'image', image_url: attachment.author_icon, alt_text: 'author' },
+		}),
+		rich_text_title: {
+			type: 'rich_text',
+			elements: [{ type: 'rich_text_section', elements: title }],
+		},
+		subtitle: {
+			type: 'mrkdwn',
+			text:
+				!channel || channel.startsWith('D') ? 'From a direct message' : `Posted in <#${channel}>`,
+		},
+		// containers hold 10 blocks, and each image takes one
+		child_blocks: (quiet(body) as any[]).slice(0, Math.max(0, 10 - files.filter(isImage).length)),
+	}
+
+	return { kind: 'copy', blocks: [container as unknown as AnyBlock], files }
+}
+
+/** Makes blocks read back from Slack acceptable to send again. */
+export function resendable(node: any): any {
+	if (Array.isArray(node)) return node.map(resendable)
+	if (!node || typeof node !== 'object') return node
+	if (node.type === 'image') {
+		return {
+			type: 'image',
+			alt_text: node.alt_text,
+			...(node.slack_file
+				? { slack_file: { id: node.slack_file.id } }
+				: { image_url: node.image_url }),
+		}
+	}
+	return Object.fromEntries(
+		Object.entries(node)
+			.filter(([k]) => k !== 'block_id')
+			.map(([k, v]) => [k, resendable(v)]),
+	)
 }

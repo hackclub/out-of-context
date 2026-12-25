@@ -1,7 +1,14 @@
 import type { AnyBlock } from '@slack/types'
 import { app, userClient } from '.'
 import { config } from '../config'
-import { buildContent, type Content, type SourceAttachment } from './content'
+import {
+	buildContent,
+	isImage,
+	resendable,
+	type Content,
+	type SourceAttachment,
+	type SourceFile,
+} from './content'
 
 let userBotDm: string | null = null
 
@@ -57,6 +64,43 @@ export async function getContent(dmChannel: string, dmTs: string): Promise<Conte
 	return buildContent(attachment, isPublic)
 }
 
+// downloaded as the user (who can see it) and uploaded as the bot (which posts it)
+async function copyFile(file: SourceFile, share?: { channel_id: string; thread_ts: string }) {
+	const download = await fetch(file.url_private!, {
+		headers: {
+			Authorization: `Bearer ${process.env.SLACK_XOXC_TOKEN}`,
+			Cookie: `d=${encodeURIComponent(process.env.SLACK_XOXD_TOKEN)}`,
+		},
+	})
+	if (!download.ok) throw new Error(`Downloading ${file.name} failed: ${download.status}`)
+	const data = await download.arrayBuffer()
+
+	const upload = (await app.request('files.getUploadURLExternal', {
+		filename: file.name ?? 'file',
+		length: data.byteLength,
+	} as any)) as unknown as { upload_url: string; file_id: string }
+	const sent = await fetch(upload.upload_url, { method: 'POST', body: data })
+	if (!sent.ok) throw new Error(`Uploading ${file.name} failed: ${sent.status}`)
+	await app.request('files.completeUploadExternal', {
+		files: [{ id: upload.file_id }],
+		...share,
+	} as any)
+
+	return upload.file_id
+}
+
+// a fresh upload can take a few seconds before blocks may refer to it
+async function retryWhileProcessing<T>(send: () => Promise<T>) {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await send()
+		} catch (e) {
+			if (attempt >= 5 || !String(e).includes('invalid_blocks')) throw e
+			await new Promise((resolve) => setTimeout(resolve, attempt * 1000))
+		}
+	}
+}
+
 /**
  * Posts `header` (which must mention the source link when there is one) followed
  * by the message, without ever forwarding a forward.
@@ -67,14 +111,52 @@ export async function postContent(
 	header: AnyBlock,
 	params: { text: string; footer?: AnyBlock[]; metadata?: Record<string, unknown> },
 ) {
-	return (await app.request('chat.postMessage', {
-		channel,
-		text: content.kind === 'link' ? `${params.text} ${content.url}` : params.text,
-		blocks: JSON.stringify([header, ...content.blocks, ...(params.footer ?? [])]),
-		unfurl_links: content.kind === 'link',
-		unfurl_media: content.kind === 'link',
-		metadata: params.metadata && JSON.stringify(params.metadata),
-	} as any)) as unknown as { channel: string; ts: string }
+	const files = content.kind === 'copy' ? content.files : []
+	let body = content.blocks as any[]
+	if (files.some(isImage)) {
+		const images = []
+		for (const file of files.filter(isImage).slice(0, 10)) {
+			const id = await copyFile(file)
+			images.push({ type: 'image', slack_file: { id }, alt_text: file.name ?? 'image' })
+		}
+		body = [{ ...body[0], child_blocks: [...body[0].child_blocks, ...images] }]
+	}
+
+	const posted = (await retryWhileProcessing(() =>
+		app.request('chat.postMessage', {
+			channel,
+			text: content.kind === 'link' ? `${params.text} ${content.url}` : params.text,
+			blocks: JSON.stringify([header, ...body, ...(params.footer ?? [])]),
+			unfurl_links: content.kind === 'link',
+			unfurl_media: content.kind === 'link',
+			metadata: params.metadata && JSON.stringify(params.metadata),
+		} as any),
+	)) as unknown as { channel: string; ts: string }
+
+	for (const file of files.filter((f) => !isImage(f))) {
+		await copyFile(file, { channel_id: posted.channel, thread_ts: posted.ts }).catch((e) =>
+			console.error('Failed to attach file:', e),
+		)
+	}
+
+	return posted
+}
+
+/** The copied message already on a review post, to keep when editing it. */
+export async function getPreview(channel: string, ts: string): Promise<AnyBlock[]> {
+	try {
+		const history = (await userClient.request('conversations.history', {
+			channel,
+			latest: ts,
+			inclusive: true,
+			limit: 1,
+		})) as any
+		const blocks: any[] = history.messages?.[0]?.ts === ts ? history.messages[0].blocks : []
+		return resendable(blocks.filter((b) => b.type === 'container'))
+	} catch (e) {
+		console.error('Failed to read review preview:', e)
+		return []
+	}
 }
 
 export function originalLink(content: Content) {
