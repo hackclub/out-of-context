@@ -35,11 +35,13 @@ import {
 	type User,
 } from '../queries/users'
 import {
+	deletePosted,
 	forwardMessageFromUser,
 	getContent,
 	getPreview,
 	originalLink,
 	postContent,
+	shareNative,
 } from './operations'
 import { BAN_CALLBACK_ID, banDurationExpiry, generateBanModal } from './views/ban-modal'
 import { generateUserInspectBlocks } from './views/user-inspect'
@@ -205,7 +207,19 @@ export function attachListeners(app: App, userApp: App) {
 				},
 			}
 
-			if (content.kind !== 'forward') {
+			if (content.kind === 'copy' && content.source) {
+				const shared = await shareNative(
+					content.source,
+					config.slack.channelId,
+					mentions,
+					header,
+					metadata,
+				)
+				postedChannelId = shared?.channel
+				postedMessageTs = shared?.ts
+			}
+
+			if (!postedChannelId && content.kind !== 'forward') {
 				const posted = await postContent(config.slack.channelId, content, header, {
 					text: mentions,
 					metadata,
@@ -249,9 +263,9 @@ export function attachListeners(app: App, userApp: App) {
 			await approveSubmission(submission.id, postedChannelId, postedMessageTs)
 		} catch (e) {
 			if (postedChannelId && postedMessageTs) {
-				app
-					.request('chat.delete', { channel: postedChannelId, ts: postedMessageTs })
-					.catch((e) => console.error('Failed to delete failed approved OOC:', e))
+				deletePosted(postedChannelId, postedMessageTs).catch((e) =>
+					console.error('Failed to delete failed approved OOC:', e),
+				)
 			}
 			throw e
 		}

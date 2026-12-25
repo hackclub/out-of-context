@@ -20,7 +20,13 @@ export type Content =
 	| { kind: 'link'; url: string; blocks: AnyBlock[] }
 	// private channel or DM: the bot can't see it, so rebuild it from the forward.
 	// `blocks` is a single container; files get re-uploaded into it when posting
-	| { kind: 'copy'; blocks: AnyBlock[]; files: SourceFile[] }
+	| {
+			kind: 'copy'
+			blocks: AnyBlock[]
+			files: SourceFile[]
+			// where the original is, in case the user account can share it itself
+			source?: { channel: string; ts: string }
+	  }
 	// private with nothing we can rebuild: keep forwarding
 	| { kind: 'forward' }
 
@@ -117,7 +123,12 @@ export function buildContent(attachment: SourceAttachment, isPublic: boolean): C
 		child_blocks: (quiet(body) as any[]).slice(0, Math.max(0, 10 - files.filter(isImage).length)),
 	}
 
-	return { kind: 'copy', blocks: [container as unknown as AnyBlock], files }
+	return {
+		kind: 'copy',
+		blocks: [container as unknown as AnyBlock],
+		files,
+		...(channel && attachment.ts && { source: { channel, ts: attachment.ts } }),
+	}
 }
 
 /** Makes blocks read back from Slack acceptable to send again. */

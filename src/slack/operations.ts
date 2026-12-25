@@ -142,6 +142,42 @@ export async function postContent(
 	return posted
 }
 
+/**
+ * Slack's own card for a private message. Only works when the user account can
+ * see the original, and the post comes from that account instead of the bot.
+ */
+export async function shareNative(
+	source: { channel: string; ts: string },
+	destination: string,
+	text: string,
+	header: AnyBlock,
+	metadata: Record<string, unknown>,
+) {
+	let posted: { channel: string; ts: string }
+	try {
+		posted = (await userClient.request('chat.shareMessage', {
+			channel: source.channel,
+			timestamp: source.ts,
+			share_channel: destination,
+			text,
+		} as any)) as unknown as { channel: string; ts: string }
+	} catch {
+		return undefined
+	}
+
+	// it's posted by now, so a failed header edit must not post it a second time
+	await userClient
+		.request('chat.update', {
+			channel: posted.channel,
+			ts: posted.ts,
+			blocks: JSON.stringify([header]),
+			metadata: JSON.stringify(metadata),
+		} as any)
+		.catch((e) => console.error('Failed to set header on shared message:', e))
+
+	return { channel: posted.channel, ts: posted.ts }
+}
+
 /** The copied message already on a review post, to keep when editing it. */
 export async function getPreview(channel: string, ts: string): Promise<AnyBlock[]> {
 	try {
@@ -156,6 +192,15 @@ export async function getPreview(channel: string, ts: string): Promise<AnyBlock[
 	} catch (e) {
 		console.error('Failed to read review preview:', e)
 		return []
+	}
+}
+
+// a natively shared post belongs to the user account, so the bot can't delete it
+export async function deletePosted(channel: string, ts: string) {
+	try {
+		await app.request('chat.delete', { channel, ts })
+	} catch {
+		await userClient.request('chat.delete', { channel, ts })
 	}
 }
 
