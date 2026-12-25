@@ -25,7 +25,7 @@
 	"oauth_config": {
 		"scopes": {
 			"user": ["channels:read", "chat:write", "groups:read", "im:history", "im:read", "mpim:read"],
-			"bot": ["im:write", "users:read", "chat:write", "chat:write.customize", "commands"]
+			"bot": ["im:write", "users:read", "chat:write", "chat:write.customize", "commands", "files:write"]
 		},
 		"pkce_enabled": false
 	},

@@ -34,7 +34,15 @@ import {
 	setUserTrusted,
 	type User,
 } from '../queries/users'
-import { forwardMessageFromUser } from './operations'
+import {
+	deletePosted,
+	forwardMessageFromUser,
+	getContent,
+	getPreview,
+	originalLink,
+	postContent,
+	shareNative,
+} from './operations'
 import { BAN_CALLBACK_ID, banDurationExpiry, generateBanModal } from './views/ban-modal'
 import { generateUserInspectBlocks } from './views/user-inspect'
 
@@ -102,32 +110,42 @@ export function attachListeners(app: App, userApp: App) {
 				})
 
 				const buttonValue = JSON.stringify({ id: submission.id })
-				forwarded = await forwardMessageFromUser(
-					event.channel.id,
-					event.ts,
-					config.slack.reviewChannelId,
-					{
-						blocks: blocks(
-							richText(R.section(`OOC #${submission.id} submitted by `, R.user(event.user))),
-						),
-					},
+				const title = `OOC #${submission.id} submitted by <@${event.user}>`
+				const buttons = actions(
+					button('Approve').id('approve').value(buttonValue).style('primary'),
+					button('Reject (not OOC)').id('reject_ooc').value(buttonValue),
+					button('Reject (Explicit)').id('reject_explicit').value(buttonValue).style('danger'),
 				)
-				await app
-					.channel(forwarded.channel)
-					.message(forwarded.ts)
-					.edit({
-						blocks: blocks(
-							section(mrkdwn(`OOC #${submission.id} submitted by <@${event.user}>`).verbatim()),
-							actions(
-								button('Approve').id('approve').value(buttonValue).style('primary'),
-								button('Reject (not OOC)').id('reject_ooc').value(buttonValue),
-								button('Reject (Explicit)')
-									.id('reject_explicit')
-									.value(buttonValue)
-									.style('danger'),
-							),
-						),
+				const content = await getContent(channel.id, event.ts)
+
+				if (content.kind !== 'forward') {
+					forwarded = await postContent(
+						config.slack.reviewChannelId,
+						content,
+						blocks(section(mrkdwn(title + originalLink(content)).verbatim()))[0]!,
+						{ text: title, footer: blocks(buttons) },
+					).catch((e) => {
+						console.error('Failed to copy message, forwarding instead:', e)
+						return undefined
 					})
+				}
+
+				if (!forwarded) {
+					forwarded = await forwardMessageFromUser(
+						channel.id,
+						event.ts,
+						config.slack.reviewChannelId,
+						{
+							blocks: blocks(
+								richText(R.section(`OOC #${submission.id} submitted by `, R.user(event.user))),
+							),
+						},
+					)
+					await app
+						.channel(forwarded.channel)
+						.message(forwarded.ts)
+						.edit({ blocks: blocks(section(mrkdwn(title).verbatim()), buttons) })
+				}
 			} catch (e) {
 				if (submission) {
 					deleteSubmission(submission.id).catch((e) =>
@@ -172,51 +190,82 @@ export function attachListeners(app: App, userApp: App) {
 	) {
 		let postedChannelId, postedMessageTs
 		try {
-			;({ channel: postedChannelId, ts: postedMessageTs } = await forwardMessageFromUser(
-				submission.forwardedChannelId,
-				submission.forwardedMessageTs,
-				config.slack.channelId,
-				{ text: `<@${submission.submitterId}> (<@${submission.originalMessageUser}>)` },
-			))
-			await app
-				.channel(postedChannelId)
-				.message(postedMessageTs)
-				.edit({
-					blocks: blocks(
-						context(
-							image('user pfp').url(`https://cachet.dunkirk.sh/users/${submission.submitterId}/r`),
-							`<@${submission.submitterId}> (<@${submission.originalMessageUser}>)`,
-						),
-					),
-					metadata: {
-						event_type: 'out_of_context_posted',
-						event_payload: {
-							id: submission.id,
-							submitter: submission.submitterId,
-							submittedAt: submission.createdAt,
-						},
-					},
+			const content = await getContent(submission.forwardedChannelId, submission.forwardedMessageTs)
+			const mentions = `<@${submission.submitterId}> (<@${submission.originalMessageUser}>)`
+			const header = blocks(
+				context(
+					image('user pfp').url(`https://cachet.dunkirk.sh/users/${submission.submitterId}/r`),
+					mentions + originalLink(content),
+				),
+			)[0]!
+			const metadata = {
+				event_type: 'out_of_context_posted',
+				event_payload: {
+					id: submission.id,
+					submitter: submission.submitterId,
+					submittedAt: submission.createdAt,
+				},
+			}
+
+			if (content.kind === 'copy' && content.source) {
+				const shared = await shareNative(
+					content.source,
+					config.slack.channelId,
+					mentions,
+					header,
+					metadata,
+				)
+				postedChannelId = shared?.channel
+				postedMessageTs = shared?.ts
+			}
+
+			if (!postedChannelId && content.kind !== 'forward') {
+				const posted = await postContent(config.slack.channelId, content, header, {
+					text: mentions,
+					metadata,
+				}).catch((e) => {
+					console.error('Failed to copy message, forwarding instead:', e)
+					return undefined
 				})
+				postedChannelId = posted?.channel
+				postedMessageTs = posted?.ts
+			}
+
+			if (!postedChannelId || !postedMessageTs) {
+				;({ channel: postedChannelId, ts: postedMessageTs } = await forwardMessageFromUser(
+					submission.forwardedChannelId,
+					submission.forwardedMessageTs,
+					config.slack.channelId,
+					{ text: mentions },
+				))
+				await app
+					.channel(postedChannelId)
+					.message(postedMessageTs)
+					.edit({ blocks: [header], metadata })
+			}
 
 			await app
 				.channel(reviewChannelId)
 				.message(reviewMessageTs)
 				.edit({
-					blocks: blocks(
-						section(
-							mrkdwn(
-								`OOC #${submission.id} submitted by <@${submission.submitterId}> - :white_check_mark: approved by <@${actorId}>`,
-							).verbatim(),
+					blocks: [
+						...blocks(
+							section(
+								mrkdwn(
+									`OOC #${submission.id} submitted by <@${submission.submitterId}> - :white_check_mark: approved by <@${actorId}>${originalLink(content)}`,
+								).verbatim(),
+							),
 						),
-					),
+						...(await getPreview(reviewChannelId, reviewMessageTs)),
+					],
 				})
 
 			await approveSubmission(submission.id, postedChannelId, postedMessageTs)
 		} catch (e) {
 			if (postedChannelId && postedMessageTs) {
-				app
-					.request('chat.delete', { channel: postedChannelId, ts: postedMessageTs })
-					.catch((e) => console.error('Failed to delete failed approved OOC:', e))
+				deletePosted(postedChannelId, postedMessageTs).catch((e) =>
+					console.error('Failed to delete failed approved OOC:', e),
+				)
 			}
 			throw e
 		}
@@ -294,17 +343,28 @@ export function attachListeners(app: App, userApp: App) {
 				.message(submission.forwardedMessageTs)
 				.reply(message)
 
+			const content = await getContent(
+				submission.forwardedChannelId,
+				submission.forwardedMessageTs,
+			).catch(() => undefined)
+
 			await app
 				.channel(event.event.container.channel_id)
 				.message(event.event.container.message_ts)
 				.edit({
-					blocks: blocks(
-						section(
-							mrkdwn(
-								`OOC #${submission.id} submitted by <@${submission.submitterId}> - :x: rejected (${status.split('_').slice(1).join(' ').toLowerCase()}) by <@${event.event.user.id}>`,
-							).verbatim(),
+					blocks: [
+						...blocks(
+							section(
+								mrkdwn(
+									`OOC #${submission.id} submitted by <@${submission.submitterId}> - :x: rejected (${status.split('_').slice(1).join(' ').toLowerCase()}) by <@${event.event.user.id}>${content ? originalLink(content) : ''}`,
+								).verbatim(),
+							),
 						),
-					),
+						...(await getPreview(
+							event.event.container.channel_id,
+							event.event.container.message_ts,
+						)),
+					],
 				})
 
 			await updateSubmissionStatus(id, status)
