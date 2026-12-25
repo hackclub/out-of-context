@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { buildContent } from './content'
+import { buildContent, resendable } from './content'
 
 const base = {
 	text: 'hi',
@@ -59,4 +59,14 @@ test('private files are carried along in the container', () => {
 
 test('files that cannot be downloaded keep the forward', () => {
 	expect(buildContent({ ...base, files: [{}] }, false)).toEqual({ kind: 'forward' })
+})
+
+test('read-back containers drop what Slack added', () => {
+	const read = {
+		type: 'container',
+		block_id: 'b',
+		title: {},
+		rich_text_title: { type: 'rich_text' },
+	}
+	expect(resendable(read)).toEqual({ type: 'container', rich_text_title: { type: 'rich_text' } })
 })

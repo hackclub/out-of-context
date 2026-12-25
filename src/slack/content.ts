@@ -72,13 +72,29 @@ export function buildContent(attachment: SourceAttachment, isPublic: boolean): C
 	}
 	if (!body.length && !files.length) return { kind: 'forward' }
 
+	const bold = { bold: true }
+	const name = attachment.author_name ?? 'unknown'
+	// a link opens their profile without pinging them the way a mention would
 	const title: any[] = [
-		{ type: 'text', text: attachment.author_name ?? 'unknown', style: { bold: true } },
+		attachment.author_id
+			? {
+					type: 'link',
+					url: `https://hackclub.slack.com/team/${attachment.author_id}`,
+					text: name,
+					style: bold,
+				}
+			: { type: 'text', text: name, style: bold },
 	]
 	if (attachment.ts) {
 		title.push(
 			{ type: 'text', text: '  ' },
-			{ type: 'date', timestamp: Math.floor(Number(attachment.ts)), format: '{date_short_pretty}' },
+			{
+				type: 'date',
+				timestamp: Math.floor(Number(attachment.ts)),
+				format: '{date_short_pretty} at {time}',
+				// jumps to the original, for those who can see it
+				...(attachment.from_url && { url: attachment.from_url }),
+			},
 		)
 	}
 
@@ -119,7 +135,8 @@ export function resendable(node: any): any {
 	}
 	return Object.fromEntries(
 		Object.entries(node)
-			.filter(([k]) => k !== 'block_id')
+			// Slack adds a plain `title` of its own to containers, which it then rejects
+			.filter(([k]) => k !== 'block_id' && !(k === 'title' && node.rich_text_title))
 			.map(([k, v]) => [k, resendable(v)]),
 	)
 }
